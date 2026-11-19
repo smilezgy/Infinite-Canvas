@@ -41,6 +41,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 QUIET_ACCESS_PATHS = {
     "/api/queue_status",
+    "/api/queue/detail",   # 任务中心每 8s 轮询，避免高频访问日志刷屏
     "/api/canvases",
     "/api/canvases/trash",
 }
@@ -20297,8 +20298,39 @@ def run_workflow(name: str, payload: WorkflowRunRequest):
     )
     return generate(req)
 
+def _disable_windows_console_quick_edit():
+    """关闭当前控制台的“快速编辑模式”，避免鼠标误选文本时挂死服务。
+
+    Windows 控制台默认开启 QuickEdit（HKCU\\Console\\QuickEdit=1）。一旦用户在
+    终端窗口里点击/拖动选中文本，控制台进入“选择态”，进程写 stdout 会被阻塞。
+    本项目是 uvicorn 单事件循环 + 大量 print() 业务日志，stdout 一堵事件循环就停摆，
+    前端 2s/8s 轮询全部超时，页面表现为“无法自动刷新/卡住”；按任意键退出选择态
+    后立即恢复。本函数只对当前进程生效，不修改用户全局注册表设置。
+    """
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        STD_INPUT_HANDLE = -10
+        ENABLE_QUICK_EDIT_MODE = 0x0040
+        ENABLE_EXTENDED_FLAGS = 0x0080  # 改 QuickEdit 必须同时置位，否则无效
+
+        handle = kernel32.GetStdHandle(STD_INPUT_HANDLE)
+        mode = ctypes.c_uint32()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return
+        new_mode = (mode.value & ~ENABLE_QUICK_EDIT_MODE) | ENABLE_EXTENDED_FLAGS
+        if kernel32.SetConsoleMode(handle, new_mode):
+            print("[console] 已关闭终端快速编辑模式（防止鼠标选中导致服务假死）", flush=True)
+    except Exception as exc:
+        # IDE 内嵌终端 / stdout 重定向等场景拿不到控制台句柄，跳过即可，不影响启动
+        print(f"[console] 关闭快速编辑模式跳过: {exc}", flush=True)
+
+
 if __name__ == "__main__":
     import uvicorn
+    _disable_windows_console_quick_edit()
     # 关闭服务端协议级 WebSocket ping：部分客户端（如 PS UXP 面板）不会自动回 pong，
     # 默认 20s ping/20s 超时会把这些连接每隔一会儿就踢掉造成"频繁断连"。
     # 客户端有自己的应用层心跳 + 断线重连兜底，这里禁用协议 ping 更稳。
