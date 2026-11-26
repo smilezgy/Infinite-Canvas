@@ -26,6 +26,8 @@ import math
 import shlex
 import functools
 import html
+import queue
+import threading
 import xml.etree.ElementTree as ET
 from typing import List, Dict, Any, Optional, Tuple
 from threading import Lock, Thread
@@ -20298,6 +20300,89 @@ def run_workflow(name: str, payload: WorkflowRunRequest):
     )
     return generate(req)
 
+class _NonBlockingTeeStream:
+    """写操作投递到后台线程：控制台进入选择态时只阻塞后台线程，事件循环照常跑。
+
+    同时 tee 到 tmp/server.log，让报错原文落盘可查。仅包装写操作，读操作委托原流。
+    """
+
+    def __init__(self, raw, log_path):
+        self._raw = raw
+        self._log_path = log_path
+        self._queue = queue.Queue()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._drain, name="log-tee", daemon=True)
+        self._thread.start()
+
+    def _drain(self):
+        while not self._stop.is_set() or not self._queue.empty():
+            try:
+                chunk = self._queue.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            # 先落盘：终端卡在选择态时，日志也必须立即写盘供排查
+            try:
+                with open(self._log_path, "a", encoding="utf-8", errors="replace") as f:
+                    f.write(chunk)
+                    f.flush()
+            except Exception:
+                pass
+            # 再写真实终端；这里若遇选择态会阻塞，但只影响本后台线程
+            try:
+                self._raw.write(chunk)
+                self._raw.flush()
+            except Exception:
+                pass
+
+    def write(self, text):
+        if not text:
+            return 0
+        try:
+            self._queue.put(text)
+        except Exception:
+            pass
+        return len(text)
+
+    def flush(self):
+        # 关键：绝不阻塞事件循环。真正的 flush 在后台线程完成。
+        pass
+
+    def isatty(self):
+        # 让 uvicorn 关闭 ANSI 彩色输出，日志更干净
+        return False
+
+    def __getattr__(self, name):
+        # buffer/encoding/fileno 等属性委托给原流
+        return getattr(self._raw, name)
+
+
+def _install_nonblocking_stdout():
+    """把 stdout/stderr 换成非阻塞 tee 流，根治控制台选择态挂死服务的问题。
+
+    上次只关 QuickEdit 位治标不治本：右键菜单/窗口标记等方式仍会让控制台进入
+    选择态，此时写 stdout 阻塞；uvicorn 单事件循环被 print/access log 卡住，
+    前端轮询随之超时，按任意键才恢复。这里把写终端移到后台线程，事件循环不再
+    被终端阻塞；日志同时落盘到 tmp/server.log，方便排查上游报错。
+    """
+    if os.name != "nt":
+        return
+    try:
+        log_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tmp")
+        os.makedirs(log_dir, exist_ok=True)
+        log_path = os.path.join(log_dir, "server.log")
+        real_out = sys.stdout
+        real_err = sys.stderr
+        sys.stdout = _NonBlockingTeeStream(real_out, log_path)
+        sys.stderr = _NonBlockingTeeStream(real_err, log_path)
+        real_out.write(f"[console] stdout 已异步化并落盘: {log_path}\n")
+        real_out.flush()
+    except Exception as exc:
+        try:
+            sys.stderr.write(f"[console] stdout 异步化跳过: {exc}\n")
+        except Exception:
+            pass
+
+
 def _disable_windows_console_quick_edit():
     """关闭当前控制台的“快速编辑模式”，避免鼠标误选文本时挂死服务。
 
@@ -20330,6 +20415,7 @@ def _disable_windows_console_quick_edit():
 
 if __name__ == "__main__":
     import uvicorn
+    _install_nonblocking_stdout()
     _disable_windows_console_quick_edit()
     # 关闭服务端协议级 WebSocket ping：部分客户端（如 PS UXP 面板）不会自动回 pong，
     # 默认 20s ping/20s 超时会把这些连接每隔一会儿就踢掉造成"频繁断连"。
